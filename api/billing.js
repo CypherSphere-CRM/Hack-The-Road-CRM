@@ -5,6 +5,36 @@ import {getFirestore,Timestamp} from 'firebase-admin/firestore';
 import Stripe from 'stripe';
 import {trialDeadline,accessMode} from '../lib/access.js';
 
+
+// Only notify for newly created accounts, never for existing driver logins.
+async function notifySignup(account, ref, result) {
+  const created = Date.parse(account.metadata.creationTime);
+  if (!account.email || account.disabled || account.uid === 'zXrKfpgUoiMq3ySzf8f6a0S25Kv2' ||
+      !Number.isFinite(created) || Date.now() - created > 86400000 || !process.env.RESEND_API_KEY) return;
+  const saved = (await ref.get()).data() || {};
+  if (saved.signupNotificationSentAt || saved.deleting) return;
+  // Stable content and key allow safe concurrent requests and retries within 24 hours.
+  const response = await fetch('https://api.resend.com/emails', {
+    method: 'POST',
+    headers: {
+      Authorization: 'Bearer ' + process.env.RESEND_API_KEY,
+      'Content-Type': 'application/json',
+      'Idempotency-Key': 'htr-signup-' + account.uid
+    },
+    body: JSON.stringify({
+      from: 'HackTheRoad <reminders@updates.cyphersphereconsulting.com>',
+      to: ['hacktheroadllc@gmail.com'],
+      subject: 'New Hack The Road Registration',
+      text: 'A new driver registered.\nEmail: ' + account.email +
+        '\nRegistered (UTC): ' + new Date(created).toISOString() +
+        '\nInitial access: 14-day free trial.'
+    }),
+    signal: AbortSignal.timeout(5000)
+  });
+  if (!response.ok) throw Error('Signup email returned ' + response.status);
+  await ref.set({signupNotificationSentAt: Timestamp.now()}, {merge:true});
+}
+
 export default async function handler(req,res) {
   res.setHeader('Cache-Control','no-store');
   if(process.env.VERCEL_ENV !== 'production') return res.status(404).end();
@@ -81,6 +111,8 @@ export default async function handler(req,res) {
       tx.set(ref,record,{merge:true});
       return output;
     });
+    try { await notifySignup(account, ref, result); }
+    catch (error) { console.error('Signup notification failed', error.name); }
     return res.status(200).json(result);
   } catch(error){
     console.error('Live billing request failed',error.code||error.type||error.name);
